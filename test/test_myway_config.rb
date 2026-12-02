@@ -419,3 +419,64 @@ class TestAutoConfig < Minitest::Test
     assert_match(/Invalid source/, error.message)
   end
 end
+
+# Config sources must layer key by key: an environment variable for one key
+# of a section overrides that key only, and every loader sees the
+# environment the config class reports through its own `env`.
+class TestSourceLayering < Minitest::Test
+  FIXTURES_PATH = File.expand_path('fixtures', __dir__)
+
+  def setup
+    @saved = %w[RACK_ENV RAILS_ENV XDG_CONFIG_HOME].to_h { [it, ENV.fetch(it, nil)] }
+    ENV['RACK_ENV'] = 'neutral'
+    ENV.delete('RAILS_ENV')
+    @xdg = Dir.mktmpdir('myway_config_test')
+    ENV['XDG_CONFIG_HOME'] = @xdg
+  end
+
+  def teardown
+    @saved.each { |k, v| v ? ENV[k] = v : ENV.delete(k) }
+    FileUtils.rm_rf(@xdg)
+  end
+
+  def config_class(name, &)
+    Class.new(MywayConfig::Base) do
+      config_name name
+      env_prefix name
+      defaults_path File.join(FIXTURES_PATH, 'auto_config_defaults.yml')
+      auto_configure!
+      class_eval(&) if block_given?
+    end
+  end
+
+  def write_xdg(name, yaml)
+    FileUtils.mkdir_p(File.join(@xdg, name.to_s))
+    File.write(File.join(@xdg, name.to_s, "#{name}.yml"), yaml)
+  end
+
+  def test_env_var_for_one_key_keeps_the_rest_of_the_xdg_section
+    write_xdg(:layer_mask, "database:\n  host: xdg-host\n  port: 6543\n")
+    ENV['LAYER_MASK_DATABASE__NAME'] = 'env_db'
+
+    config = config_class(:layer_mask).new
+
+    assert_equal 'env_db', config.database.name
+    assert_equal 'xdg-host', config.database.host
+    assert_equal 6543, config.database.port
+  ensure
+    ENV.delete('LAYER_MASK_DATABASE__NAME')
+  end
+
+  def test_loaders_use_the_environment_the_class_reports
+    config = config_class(:layer_env) { def self.env = 'production' }.new
+
+    assert_equal 'test_db_prod', config.database.name
+    assert_equal 'prod-db.example.com', config.database.host
+    assert_nil Anyway::Settings.current_environment
+  end
+
+  def test_symbolize_keys_deep
+    assert_equal({ a: { b: 1 }, c: [{ 'd' => 2 }] },
+                 MywayConfig::Base.symbolize_keys_deep('a' => { 'b' => 1 }, c: [{ 'd' => 2 }]))
+  end
+end
