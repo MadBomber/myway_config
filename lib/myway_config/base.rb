@@ -137,6 +137,38 @@ module MywayConfig
         end
       end
 
+      # Convert Hash keys to Symbols at every level
+      #
+      # Anyway's env loader returns String keys while the YAML loaders
+      # return Symbols. Merging both as-is leaves "database" and :database
+      # side by side, and the String key wins on assignment, so a single
+      # env var replaced the whole section from the config files.
+      #
+      # @param value [Object] a Hash to convert, or any other value
+      # @return [Object] +value+ with Symbol keys if it is a Hash
+      def symbolize_keys_deep(value)
+        return value unless value.is_a?(Hash)
+
+        value.to_h { |k, v| [k.respond_to?(:to_sym) ? k.to_sym : k, symbolize_keys_deep(v)] }
+      end
+
+      # Run the block with Anyway::Settings.current_environment set to +env+
+      #
+      # The loaders choose their environment section from
+      # Anyway::Settings.current_environment, RAILS_ENV and RACK_ENV, so a
+      # class that overrides +env+ (to honor MYAPP_ENV, say) must set it for
+      # them while they run.
+      #
+      # @param env [String] environment name
+      # @return [Object] the block's value
+      def with_environment(env)
+        saved = Anyway::Settings.current_environment
+        Anyway::Settings.current_environment = env
+        yield
+      ensure
+        Anyway::Settings.current_environment = saved
+      end
+
       # Get the current environment
       #
       # Override this method to customize environment detection.
@@ -274,6 +306,27 @@ module MywayConfig
 
       self.class.validate_environment!
       super(overrides)
+    end
+
+    # Merge every configuration source, lowest priority first
+    #
+    # Overrides Anyway::Config#load_from_sources so that each source's keys
+    # are Symbols before merging (one env var then overrides one key, not a
+    # whole section) and every loader runs under this class's +env+.
+    #
+    # @param base_config [Hash] values accumulated so far
+    # @return [Hash] +base_config+ with every source merged in
+    def load_from_sources(base_config, **)
+      # configuration_sources arrived in anyway_config 2.8
+      source_filter = self.class.configuration_sources if self.class.respond_to?(:configuration_sources)
+      self.class.with_environment(self.class.env) do
+        Anyway.loaders.each do |(id, loader)|
+          next if source_filter && !source_filter.include?(id)
+
+          Anyway::Utils.deep_merge!(base_config, self.class.symbolize_keys_deep(loader.call(**)))
+        end
+      end
+      base_config
     end
 
     private
